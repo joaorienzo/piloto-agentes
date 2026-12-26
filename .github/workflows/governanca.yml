@@ -1,0 +1,88 @@
+# Checks de governança do piloto (fase 0).
+# Roda em pull_request_target: a definição vem sempre da main, nunca do PR,
+# e nenhum código do PR é baixado ou executado. Só a API do GitHub é lida.
+name: governanca
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: governanca-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  arquivos-protegidos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Falhar se o PR altera arquivos de governança
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/pulls/$PR/files" --paginate \
+            --jq '.[] | .filename, (.previous_filename // empty)' > alterados.txt
+          echo "Arquivos alterados no PR:"
+          cat alterados.txt
+          if grep -E '^(\.github/|\.claude/|AGENTS\.md$|CLAUDE\.md$|GUIA-PILOTO\.md$|REVIEW\.md$|CODEOWNERS$)' alterados.txt; then
+            echo "::error::Este PR altera arquivos de governança. Essas mudanças só entram por decisão do 01, fora do fluxo dos agentes."
+            exit 1
+          fi
+          echo "Nenhum arquivo de governança alterado."
+
+  aprovacao-01:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      APROVADOR: joaorienzo
+      ROTULO: aprovado-01
+    steps:
+      - name: Invalidar a aprovação quando chega commit novo
+        if: github.event.action == 'synchronize'
+        run: |
+          set -euo pipefail
+          if gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx "$ROTULO"; then
+            gh api -X DELETE "repos/$REPO/issues/$PR/labels/$ROTULO" > /dev/null
+            echo "Commit novo no PR: rótulo $ROTULO removido. O 01 precisa aprovar esta nova versão."
+          fi
+
+      - name: Conferir a aprovação do 01
+        run: |
+          set -euo pipefail
+          if ! gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx "$ROTULO"; then
+            echo "::error::O PR não tem o rótulo $ROTULO."
+            exit 1
+          fi
+          ultimo=$(gh api "repos/$REPO/issues/$PR/events" --paginate \
+            --jq "[.[] | select(.event == \"labeled\" and .label.name == \"$ROTULO\")] | last // empty" | tail -n 1)
+          if [ -z "$ultimo" ]; then
+            echo "::error::Não encontrei o evento de aplicação do rótulo $ROTULO."
+            exit 1
+          fi
+          ator=$(jq -r '.actor.login' <<< "$ultimo")
+          app=$(jq -r '.performed_via_github_app.slug // "nenhum"' <<< "$ultimo")
+          quando=$(jq -r '.created_at' <<< "$ultimo")
+          echo "Última aplicação de $ROTULO: conta=$ator app=$app em $quando"
+          if [ "$ator" != "$APROVADOR" ]; then
+            echo "::error::O rótulo foi aplicado pela conta $ator, não pelo 01."
+            exit 1
+          fi
+          if [ "$app" != "nenhum" ]; then
+            echo "::error::O rótulo foi aplicado pelo app $app, não diretamente pelo 01."
+            exit 1
+          fi
+          echo "Aprovação válida para esta versão do PR."
