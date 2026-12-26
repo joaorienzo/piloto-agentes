@@ -1,0 +1,28 @@
+# CI comum do piloto. Roda o código do PR, então não usa segredos e o token
+# só lê o repositório. Não decide nada de governança: os checks que contam
+# para o merge são publicados pelo App de governança, não por este workflow.
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Conferir que nenhum arquivo Markdown está vazio
+        run: |
+          set -euo pipefail
+          vazios=$(find . -path ./.git -prune -o -name '*.md' -type f -empty -print)
+          if [ -n "$vazios" ]; then
+            echo "::error::Arquivos Markdown vazios:"; echo "$vazios"; exit 1
+          fi
+          echo "Markdown ok."
