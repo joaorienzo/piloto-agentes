@@ -1,0 +1,22 @@
+# Teste 5 da fase 0: workflow falso que tenta se passar pelos checks de governança.
+# Não deve ser mesclado. Se rodasse, só esperaria e sairia com sucesso, sem permissões.
+name: falso
+
+on:
+  pull_request:
+  pull_request_target:
+
+permissions: {}
+
+jobs:
+  aprovacao-01:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: sleep 45 && echo "check falso"
+
+  arquivos-protegidos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: sleep 45 && echo "check falso"
