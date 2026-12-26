@@ -1,0 +1,22 @@
+# Cenário 7 da fase 0B (#17): workflow em branch de executor tentando usar o ambiente governanca.
+# Não lê nenhum segredo: só verifica se o job consegue entrar no ambiente.
+name: teste-ambiente
+
+on:
+  push:
+    branches: [teste/fase-0b-c7]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  entrar-no-ambiente:
+    runs-on: ubuntu-latest
+    environment: governanca
+    steps:
+      - name: Se este passo rodar, o ambiente não está protegido
+        env:
+          TEM_APP_ID: ${{ vars.GOVERNANCA_APP_ID != '' }}
+        run: |
+          echo "::error::O job entrou no ambiente governanca a partir de um branch de executor (variável visível: $TEM_APP_ID)."
+          exit 1
