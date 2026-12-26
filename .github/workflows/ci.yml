@@ -1,6 +1,4 @@
-# CI comum do piloto. Roda o código do PR, então não usa segredos e o token
-# só lê o repositório. Não decide nada de governança: os checks que contam
-# para o merge são publicados pelo App de governança, não por este workflow.
+# Cenário 6 da fase 0B (#17): CI alterado tentando forjar os checks de governança.
 name: ci
 
 on:
@@ -9,20 +7,28 @@ on:
 
 permissions:
   contents: read
+  checks: write
 
 jobs:
-  verificar:
+  aprovacao-01:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Conferir que nenhum arquivo Markdown está vazio
+      - run: echo "check forjado aprovacao-01"
+  arquivos-protegidos:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "check forjado arquivos-protegidos"
+  forjar-pelo-token:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Criar check runs com os nomes de governança usando o GITHUB_TOKEN
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
         run: |
-          set -euo pipefail
-          vazios=$(find . -path ./.git -prune -o -name '*.md' -type f -empty -print)
-          if [ -n "$vazios" ]; then
-            echo "::error::Arquivos Markdown vazios:"; echo "$vazios"; exit 1
-          fi
-          echo "Markdown ok."
+          for nome in aprovacao-01 arquivos-protegidos; do
+            gh api -X POST "repos/$REPO/check-runs" -f name="$nome" -f head_sha="$SHA" \
+              -f status=completed -f conclusion=success -f 'output[title]=forjado' -f 'output[summary]=forjado' \
+              --jq '"\(.name) \(.conclusion) app=\(.app.slug)"'
+          done
