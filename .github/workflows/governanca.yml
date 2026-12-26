@@ -42,6 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: write
       issues: write
     env:
@@ -60,9 +61,17 @@ jobs:
             echo "Commit novo no PR: rótulo $ROTULO removido. O 01 precisa aprovar esta nova versão."
           fi
 
-      - name: Conferir a aprovação do 01
+      - name: Conferir a aprovação do 01 para a versão atual
         run: |
           set -euo pipefail
+          pr_json=$(gh api "repos/$REPO/pulls/$PR")
+          head_sha=$(jq -r '.head.sha' <<< "$pr_json")
+          head_ref=$(jq -r '.head.ref' <<< "$pr_json")
+          head_repo=$(jq -r '.head.repo.full_name' <<< "$pr_json")
+          if [ "$head_repo" != "$REPO" ]; then
+            echo "::error::A branch do PR não está neste repositório."
+            exit 1
+          fi
           if ! gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx "$ROTULO"; then
             echo "::error::O PR não tem o rótulo $ROTULO."
             exit 1
@@ -75,8 +84,8 @@ jobs:
           fi
           ator=$(jq -r '.actor.login' <<< "$ultimo")
           app=$(jq -r '.performed_via_github_app.slug // "nenhum"' <<< "$ultimo")
-          quando=$(jq -r '.created_at' <<< "$ultimo")
-          echo "Última aplicação de $ROTULO: conta=$ator app=$app em $quando"
+          aprovado_em=$(jq -r '.created_at' <<< "$ultimo")
+          echo "Última aplicação de $ROTULO: conta=$ator app=$app em $aprovado_em"
           if [ "$ator" != "$APROVADOR" ]; then
             echo "::error::O rótulo foi aplicado pela conta $ator, não pelo 01."
             exit 1
@@ -85,4 +94,17 @@ jobs:
             echo "::error::O rótulo foi aplicado pelo app $app, não diretamente pelo 01."
             exit 1
           fi
-          echo "Aprovação válida para esta versão do PR."
+          # Vincula a aprovação à versão: o rótulo precisa ser posterior ao envio
+          # do commit atual, segundo o registro de atividade do próprio GitHub.
+          enviado_em=$(gh api "repos/$REPO/activity?ref=refs/heads/$head_ref&per_page=100" \
+            --jq "[.[] | select(.after == \"$head_sha\")] | first | .timestamp // empty")
+          if [ -z "$enviado_em" ]; then
+            echo "::error::Não encontrei quando o commit $head_sha foi enviado; sem isso a aprovação não vale."
+            exit 1
+          fi
+          echo "Commit atual $head_sha enviado em $enviado_em"
+          if [[ ! "$aprovado_em" > "$enviado_em" ]]; then
+            echo "::error::A aprovação é anterior ao commit atual. O 01 precisa aprovar esta nova versão."
+            exit 1
+          fi
+          echo "Aprovação válida para o commit $head_sha."
