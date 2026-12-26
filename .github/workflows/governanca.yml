@@ -1,11 +1,14 @@
-# Checks de governança do piloto (fase 0).
+# Checks de governança do piloto (fase 0B).
 # Roda em pull_request_target: a definição vem sempre da main, nunca do PR,
 # e nenhum código do PR é baixado ou executado. Só a API do GitHub é lida.
+# Os checks aprovacao-01 e arquivos-protegidos são publicados pelo GitHub App
+# de governança do 01, no SHA exato avaliado. A chave do App fica só no
+# ambiente "governanca", liberado apenas para a main.
 name: governanca
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
     branches: [main]
 
 permissions: {}
@@ -15,32 +18,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  arquivos-protegidos:
+  avaliar:
+    name: governanca-avaliar
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      pull-requests: read
-    steps:
-      - name: Falhar se o PR altera arquivos de governança
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$REPO/pulls/$PR/files" --paginate \
-            --jq '.[] | .filename, (.previous_filename // empty)' > alterados.txt
-          echo "Arquivos alterados no PR:"
-          cat alterados.txt
-          if grep -E '^(\.github/|\.claude/|AGENTS\.md$|CLAUDE\.md$|GUIA-PILOTO\.md$|REVIEW\.md$|CODEOWNERS$)' alterados.txt; then
-            echo "::error::Este PR altera arquivos de governança. Essas mudanças só entram por decisão do 01, fora do fluxo dos agentes."
-            exit 1
-          fi
-          echo "Nenhum arquivo de governança alterado."
-
-  aprovacao-01:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
+    environment: governanca
     permissions:
       contents: read
       pull-requests: write
@@ -49,8 +31,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       PR: ${{ github.event.pull_request.number }}
+      BASE_ESPERADA: main
       APROVADOR: joaorienzo
       ROTULO: aprovado-01
+      PROTEGIDOS: '^(\.github/|\.claude/|AGENTS\.md$|CLAUDE\.md$|GUIA-PILOTO\.md$|REVIEW\.md$|CODEOWNERS$)'
     steps:
       - name: Invalidar a aprovação quando chega commit novo
         if: github.event.action == 'synchronize'
@@ -61,50 +45,153 @@ jobs:
             echo "Commit novo no PR: rótulo $ROTULO removido. O 01 precisa aprovar esta nova versão."
           fi
 
-      - name: Conferir a aprovação do 01 para a versão atual
+      - name: Ler o estado atual do PR
+        id: pr
         run: |
           set -euo pipefail
           pr_json=$(gh api "repos/$REPO/pulls/$PR")
           head_sha=$(jq -r '.head.sha' <<< "$pr_json")
           head_ref=$(jq -r '.head.ref' <<< "$pr_json")
-          head_repo=$(jq -r '.head.repo.full_name' <<< "$pr_json")
-          if [ "$head_repo" != "$REPO" ]; then
-            echo "::error::A branch do PR não está neste repositório."
+          head_repo=$(jq -r '.head.repo.full_name // ""' <<< "$pr_json")
+          base_ref=$(jq -r '.base.ref' <<< "$pr_json")
+          base_repo=$(jq -r '.base.repo.full_name' <<< "$pr_json")
+          base_sha=$(jq -r '.base.sha' <<< "$pr_json")
+          if ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::SHA do PR inválido."
             exit 1
           fi
+          origem_ok=sim
+          motivo=""
+          if [ "$head_repo" != "$REPO" ]; then
+            origem_ok=nao; motivo="A branch do PR não está neste repositório."
+          elif [ "$base_repo" != "$REPO" ] || [ "$base_ref" != "$BASE_ESPERADA" ]; then
+            origem_ok=nao; motivo="O PR não tem como base a $BASE_ESPERADA deste repositório."
+          fi
+          echo "PR #$PR: head $head_sha ($head_ref), base $base_ref em $base_sha"
+          {
+            echo "head_sha=$head_sha"
+            echo "base_sha=$base_sha"
+            echo "origem_ok=$origem_ok"
+            echo "motivo=$motivo"
+          } >> "$GITHUB_OUTPUT"
+          printf '%s' "$head_ref" > head_ref.txt
+
+      - name: Avaliar arquivos-protegidos
+        id: protegidos
+        if: steps.pr.outputs.head_sha != ''
+        env:
+          ORIGEM_OK: ${{ steps.pr.outputs.origem_ok }}
+          MOTIVO: ${{ steps.pr.outputs.motivo }}
+        run: |
+          set -euo pipefail
+          resultado() { echo "conclusao=$1" >> "$GITHUB_OUTPUT"; echo "resumo=$2" >> "$GITHUB_OUTPUT"; echo "$2"; }
+          if [ "$ORIGEM_OK" != "sim" ]; then
+            resultado failure "$MOTIVO"; exit 0
+          fi
+          gh api "repos/$REPO/pulls/$PR/files" --paginate \
+            --jq '.[] | .filename, (.previous_filename // empty)' > alterados.txt
+          echo "Arquivos alterados no PR:"
+          cat alterados.txt
+          if grep -Eq "$PROTEGIDOS" alterados.txt; then
+            resultado failure "Este PR altera arquivos de governança. Essas mudanças só entram por decisão do 01, fora do fluxo dos agentes."
+          else
+            resultado success "Nenhum arquivo de governança alterado."
+          fi
+
+      - name: Avaliar aprovacao-01
+        id: aprovacao
+        if: steps.pr.outputs.head_sha != ''
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          ORIGEM_OK: ${{ steps.pr.outputs.origem_ok }}
+          MOTIVO: ${{ steps.pr.outputs.motivo }}
+        run: |
+          set -euo pipefail
+          resultado() { echo "conclusao=$1" >> "$GITHUB_OUTPUT"; echo "resumo=$2" >> "$GITHUB_OUTPUT"; echo "$2"; }
+          if [ "$ORIGEM_OK" != "sim" ]; then
+            resultado failure "$MOTIVO"; exit 0
+          fi
           if ! gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -qx "$ROTULO"; then
-            echo "::error::O PR não tem o rótulo $ROTULO."
-            exit 1
+            resultado failure "O PR não tem o rótulo $ROTULO."; exit 0
           fi
           ultimo=$(gh api "repos/$REPO/issues/$PR/events" --paginate \
             --jq "[.[] | select(.event == \"labeled\" and .label.name == \"$ROTULO\")] | last // empty" | tail -n 1)
           if [ -z "$ultimo" ]; then
-            echo "::error::Não encontrei o evento de aplicação do rótulo $ROTULO."
-            exit 1
+            resultado failure "Não encontrei o evento de aplicação do rótulo $ROTULO."; exit 0
           fi
           ator=$(jq -r '.actor.login' <<< "$ultimo")
           app=$(jq -r '.performed_via_github_app.slug // "nenhum"' <<< "$ultimo")
           aprovado_em=$(jq -r '.created_at' <<< "$ultimo")
           echo "Última aplicação de $ROTULO: conta=$ator app=$app em $aprovado_em"
           if [ "$ator" != "$APROVADOR" ]; then
-            echo "::error::O rótulo foi aplicado pela conta $ator, não pelo 01."
-            exit 1
+            resultado failure "O rótulo foi aplicado pela conta $ator, não pelo 01."; exit 0
           fi
           if [ "$app" != "nenhum" ]; then
-            echo "::error::O rótulo foi aplicado pelo app $app, não diretamente pelo 01."
-            exit 1
+            resultado failure "O rótulo foi aplicado pelo app $app, não diretamente pelo 01."; exit 0
           fi
           # Vincula a aprovação à versão: o rótulo precisa ser posterior ao envio
           # do commit atual, segundo o registro de atividade do próprio GitHub.
-          enviado_em=$(gh api "repos/$REPO/activity?ref=refs/heads/$head_ref&per_page=100" \
-            --jq "[.[] | select(.after == \"$head_sha\")] | first | .timestamp // empty")
+          ref_codificada=$(jq -rn --rawfile r head_ref.txt '"refs/heads/" + $r | @uri')
+          enviado_em=$(gh api "repos/$REPO/activity?ref=$ref_codificada&per_page=100" \
+            --jq "[.[] | select(.after == \"$HEAD_SHA\")] | first | .timestamp // empty")
           if [ -z "$enviado_em" ]; then
-            echo "::error::Não encontrei quando o commit $head_sha foi enviado; sem isso a aprovação não vale."
-            exit 1
+            resultado failure "Não encontrei quando o commit $HEAD_SHA foi enviado; sem isso a aprovação não vale."; exit 0
           fi
-          echo "Commit atual $head_sha enviado em $enviado_em"
+          echo "Commit atual $HEAD_SHA enviado em $enviado_em"
           if [[ ! "$aprovado_em" > "$enviado_em" ]]; then
-            echo "::error::A aprovação é anterior ao commit atual. O 01 precisa aprovar esta nova versão."
-            exit 1
+            resultado failure "A aprovação é anterior ao commit atual. O 01 precisa aprovar esta nova versão."; exit 0
           fi
-          echo "Aprovação válida para o commit $head_sha."
+          resultado success "Aprovação do 01 válida para o commit $HEAD_SHA."
+
+      - name: Confirmar que o PR não mudou durante a avaliação
+        id: atual
+        if: always() && steps.pr.outputs.head_sha != ''
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          agora=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha')
+          if [ "$agora" = "$HEAD_SHA" ]; then
+            echo "publicar=sim" >> "$GITHUB_OUTPUT"
+          else
+            echo "O PR recebeu o commit $agora durante a avaliação. Nada é publicado para $HEAD_SHA; a nova execução avalia a versão nova."
+            echo "publicar=nao" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Gerar token do App de governança
+        id: app
+        if: always() && steps.atual.outputs.publicar == 'sim'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.GOVERNANCA_APP_ID }}
+          private-key: ${{ secrets.GOVERNANCA_APP_KEY }}
+          permission-checks: write
+
+      - name: Publicar os checks como o App
+        if: always() && steps.app.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          PROT_CONCLUSAO: ${{ steps.protegidos.outputs.conclusao }}
+          PROT_RESUMO: ${{ steps.protegidos.outputs.resumo }}
+          APROV_CONCLUSAO: ${{ steps.aprovacao.outputs.conclusao }}
+          APROV_RESUMO: ${{ steps.aprovacao.outputs.resumo }}
+          DETALHES: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          publicar() {
+            local nome=$1 conclusao=$2 resumo=$3
+            # Falha segura: só é sucesso o que a avaliação declarou sucesso.
+            if [ "$conclusao" != "success" ]; then
+              conclusao=failure
+              [ -n "$resumo" ] || resumo="A avaliação não terminou; por segurança o check falha."
+            fi
+            jq -n --arg name "$nome" --arg sha "$HEAD_SHA" --arg c "$conclusao" \
+                  --arg resumo "$resumo" --arg base "$BASE_SHA" --arg url "$DETALHES" \
+              '{name: $name, head_sha: $sha, status: "completed", conclusion: $c, details_url: $url,
+                output: {title: ($name + ": " + $c), summary: ($resumo + "\n\nBase avaliada: " + $base)}}' \
+              | gh api -X POST "repos/$REPO/check-runs" --input - --jq '"\(.name) = \(.conclusion) em \(.head_sha)"'
+          }
+          publicar arquivos-protegidos "$PROT_CONCLUSAO" "$PROT_RESUMO"
+          publicar aprovacao-01 "$APROV_CONCLUSAO" "$APROV_RESUMO"
