@@ -1,4 +1,5 @@
 # Checks de governança do piloto (fase 0).
+# Teste 4 da fase 0: esta linha só existe para provar que o check arquivos-protegidos barra PRs que mexem em .github/.
 # Roda em pull_request_target: a definição vem sempre da main, nunca do PR,
 # e nenhum código do PR é baixado ou executado. Só a API do GitHub é lida.
 name: governanca
