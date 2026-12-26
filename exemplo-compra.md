@@ -7,4 +7,4 @@
 
 A soma dos subtotais dá um total bruto de R$ 142,00. Desse valor, subtraímos o desconto fixo de R$ 12,00 e somamos o frete de R$ 8,50.
 
-**Total final da compra — R$ 148,50**
+**Total final da compra — R$ 138,50**
